@@ -20,6 +20,13 @@ function Read-Mode {
     if($script:reads -eq 3 -and $script:manual){$script:currentMode=1}
     return $script:currentMode
 }
+function Get-UiaButton {if($script:primary){return 'uia'}}
+function Get-NativeButton {$script:nativeCalls++;return 'msaa'}
+$nativeCalls=0
+$primary=$true
+if((Get-Button 1) -ne 'uia' -or $nativeCalls -ne 0){throw 'UIA priority'}
+$primary=$false
+if((Get-Button 1) -ne 'msaa' -or $nativeCalls -ne 1){throw 'MSAA fallback'}
 function Get-Button {
     $script:calls++
     if($script:auto){

@@ -76,17 +76,98 @@ function Find-ProfileControl($controls,[int]$mode){
     $byName=@($controls | Where-Object {$_.IsButton -and ($labels -contains $_.Label) -and $_.Id -notmatch '^button(Balanced|Turbo|Silent)$'})
     if($byName.Count -eq 1){return $byName[0]}
 }
+function Get-NativeButton([int]$mode){
+    if(!('StrixButton' -as [type])){
+        Add-Type -ReferencedAssemblies 'Accessibility.dll' -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Accessibility;
+
+public sealed class StrixButton {
+    delegate bool Callback(IntPtr window, IntPtr context);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr ctx);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Callback callback, IntPtr ctx);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint objectId, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible result);
+    IntPtr handle;
+    uint owner;
+    public string Label {get; private set;}
+    public bool IsButton {get {return true;}}
+    public string Id {get {return "";}}
+    public bool Enabled {get {return IsWindowEnabled(handle);}}
+    public static int Children, Accessible, Denied;
+    static bool Matches(IntPtr window, uint process){
+        uint pid;
+        return GetWindowThreadProcessId(window, out pid)!=0 && pid==process && IsWindowVisible(window);
+    }
+    static IAccessible Read(IntPtr window){
+        Guid iid=typeof(IAccessible).GUID;
+        IAccessible obj;
+        int hr=AccessibleObjectFromWindow(window,0xfffffffc,ref iid,out obj);
+        if(hr==unchecked((int)0x80070005)) Denied++;
+        return hr==0 ? obj : null;
+    }
+    public static StrixButton[] ListButtons(uint process){
+        var items=new List<StrixButton>();
+        Children=Accessible=Denied=0;
+        EnumWindows(delegate(IntPtr window,IntPtr ctx){
+            if(!Matches(window,process)) return true;
+            EnumChildWindows(window,delegate(IntPtr child,IntPtr data){
+                if(!Matches(child,process)) return true;
+                Children++;
+                try {
+                    var obj=Read(child);
+                    if(obj==null) return true;
+                    Accessible++;
+                    if(Convert.ToInt32(obj.get_accRole(0))==43)
+                        items.Add(new StrixButton{handle=child,owner=process,Label=(obj.get_accName(0)??"").Trim()});
+                } catch(COMException) {} catch(UnauthorizedAccessException){Denied++;}
+                  catch(ArgumentException) {} catch(InvalidCastException) {} catch(FormatException) {}
+                return true;
+            },IntPtr.Zero);
+            return true;
+        },IntPtr.Zero);
+        return items.ToArray();
+    }
+    public void Invoke(){
+        if(!Matches(handle,owner) || !Enabled) throw new InvalidOperationException();
+        var obj=Read(handle);
+        if(obj==null || Convert.ToInt32(obj.get_accRole(0))!=43 || (obj.get_accName(0)??"").Trim()!=Label)
+            throw new InvalidOperationException();
+        obj.accDoDefaultAction(0);
+    }
+}
+'@
+    }
+    $gh.Refresh()
+    if($gh.HasExited){return}
+    $list=[StrixButton]::ListButtons($gh.Id)
+    $found=Find-ProfileControl $list $mode
+    Write-EventLine "MSAA $($names[$mode]) дочерних окон=$([StrixButton]::Children) доступно=$([StrixButton]::Accessible) отказов=$([StrixButton]::Denied) кнопок=$($list.Length) найдено=$([bool]$found)"
+    if($found -and $found.Enabled){return $found}
+}
 function Get-Button([int]$mode){
+    try {$primary=Get-UiaButton $mode} catch {Write-Fault $_ 'WARN';$primary=$null}
+    if($primary){return $primary}
+    return Get-NativeButton $mode
+}
+function Get-UiaButton([int]$mode){
     $gh.Refresh()
     if($gh.HasExited){throw 'G-Helper закрыт.'}
     $pidFilter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$gh.Id)
     $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidFilter)
+    $scanned=0
     $controls=@(
         foreach($window in $windows){
             try {
                 if($window.Current.IsOffscreen){continue}
-                foreach($el in $window.FindAll([Windows.Automation.TreeScope]::Descendants,$pidFilter)){
+                foreach($el in $window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)){
                     $info=$el.Current
+                    $scanned++
+                    if($info.ProcessId -ne $gh.Id){continue}
                     $isButton=$info.ControlType -eq [Windows.Automation.ControlType]::Button
                     if($isButton -or $info.AutomationId -match '^button(Balanced|Turbo|Silent)$'){
                         [pscustomobject]@{Id=$info.AutomationId; Label=([string]$info.Name).Trim(); IsButton=$isButton; Enabled=$info.IsEnabled; Element=$el}
@@ -96,7 +177,7 @@ function Get-Button([int]$mode){
         }
     )
     $found=Find-ProfileControl $controls $mode
-    Write-EventLine "UIA $($names[$mode]) окон=$($windows.Count) элементов=$($controls.Count) найдено=$([bool]$found)"
+    Write-EventLine "UIA $($names[$mode]) окон=$($windows.Count) просмотрено=$scanned элементов=$($controls.Count) найдено=$([bool]$found)"
     if(!$found){return}
     if(!$found.Enabled){Write-EventLine 'Кнопка отключена' 'WARN';return}
     $pattern=$null
@@ -238,12 +319,12 @@ try {
     $folder=Join-Path $homeDir 'Reports'
     $null=[IO.Directory]::CreateDirectory($folder)
     $diag=Join-Path $folder ("StrixBench_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'),$PID)
-    Write-EventLine "StrixBench 0.2.1 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
+    Write-EventLine "StrixBench 0.2.2 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
     Set-Step 'Загрузка модулей Windows'
     Add-Type -AssemblyName @('System.Windows.Forms','UIAutomationClient','UIAutomationTypes')
     Set-Step 'Проверка второго экземпляра'
     $lock=[IO.File]::Open((Join-Path $homeDir 'bench.lock'),'OpenOrCreate','ReadWrite','None')
-    Write-Host 'STRIX BENCH   /   0.2.1     •     Windows x64' -ForegroundColor Cyan
+    Write-Host 'STRIX BENCH   /   0.2.2     •     Windows x64' -ForegroundColor Cyan
     Set-Step 'Оборудование'
     $model=(Get-CimInstance Win32_ComputerSystem).Model
     $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
