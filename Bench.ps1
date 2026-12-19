@@ -78,7 +78,7 @@ function Find-ProfileControl($controls,[int]$mode){
 }
 function Get-NativeButton([int]$mode){
     if(!('StrixButton' -as [type])){
-        Add-Type -ReferencedAssemblies 'Accessibility.dll' -TypeDefinition @'
+        Add-Type -ReferencedAssemblies @('Accessibility.dll','System.dll') -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -92,6 +92,32 @@ public sealed class StrixButton {
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint objectId, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible result);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder text,int count);
+    [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern IntPtr ReadText(IntPtr hwnd,uint msg,UIntPtr size,System.Text.StringBuilder text,uint flags,uint timeout,out UIntPtr result);
+    [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",SetLastError=true)]
+    static extern IntPtr Click(IntPtr hwnd,uint msg,UIntPtr wp,IntPtr lp,uint flags,uint timeout,out UIntPtr result);
+    public bool ByCaption {get; private set;}
+    public static int NativeCount, NamedCount;
+    static string Caption(IntPtr h){
+        var cls=new System.Text.StringBuilder(128);
+        if(GetClassName(h,cls,cls.Capacity)==0) return null;
+        string type=cls.ToString();
+        if(!type.Equals("Button",StringComparison.OrdinalIgnoreCase) &&
+           !(type.StartsWith("WindowsForms",StringComparison.OrdinalIgnoreCase) &&
+             type.IndexOf(".BUTTON.",StringComparison.OrdinalIgnoreCase)>=0)) return null;
+        NativeCount++;
+        UIntPtr result;
+        var text=new System.Text.StringBuilder(96);
+        if(ReadText(h,13,(UIntPtr)96u,text,2,100,out result)==IntPtr.Zero){
+            if(Marshal.GetLastWin32Error()==5) Denied++;
+            return null;
+        }
+        var label=text.ToString().Replace("&","").Trim();
+        if(label.Length==0) return null;
+        NamedCount++;
+        return label;
+    }
     IntPtr handle;
     uint owner;
     public string Label {get; private set;}
@@ -112,16 +138,21 @@ public sealed class StrixButton {
     }
     public static StrixButton[] ListButtons(uint process){
         var items=new List<StrixButton>();
-        Children=Accessible=Denied=0;
+        NativeCount=NamedCount=Children=Accessible=Denied=0;
         EnumWindows(delegate(IntPtr window,IntPtr ctx){
             if(!Matches(window,process)) return true;
             EnumChildWindows(window,delegate(IntPtr child,IntPtr data){
                 if(!Matches(child,process)) return true;
                 Children++;
                 try {
+                    string caption=Caption(child);
                     var obj=Read(child);
+                    if(obj!=null) Accessible++;
+                    if(caption!=null && (obj==null || Convert.ToInt32(obj.get_accRole(0))!=43 || String.IsNullOrWhiteSpace(obj.get_accName(0)))){
+                        items.Add(new StrixButton{handle=child,owner=process,Label=caption,ByCaption=true});
+                        return true;
+                    }
                     if(obj==null) return true;
-                    Accessible++;
                     if(Convert.ToInt32(obj.get_accRole(0))==43)
                         items.Add(new StrixButton{handle=child,owner=process,Label=(obj.get_accName(0)??"").Trim()});
                 } catch(COMException) {} catch(UnauthorizedAccessException){Denied++;}
@@ -134,6 +165,13 @@ public sealed class StrixButton {
     }
     public void Invoke(){
         if(!Matches(handle,owner) || !Enabled) throw new InvalidOperationException();
+        if(ByCaption){
+            if(Caption(handle)!=Label || !Matches(handle,owner)) throw new InvalidOperationException();
+            UIntPtr result;
+            if(Click(handle,0xF5,UIntPtr.Zero,IntPtr.Zero,2,1000,out result)==IntPtr.Zero)
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return;
+        }
         var obj=Read(handle);
         if(obj==null || Convert.ToInt32(obj.get_accRole(0))!=43 || (obj.get_accName(0)??"").Trim()!=Label)
             throw new InvalidOperationException();
@@ -147,6 +185,7 @@ public sealed class StrixButton {
     $list=[StrixButton]::ListButtons($gh.Id)
     $found=Find-ProfileControl $list $mode
     Write-EventLine "MSAA $($names[$mode]) дочерних окон=$([StrixButton]::Children) доступно=$([StrixButton]::Accessible) отказов=$([StrixButton]::Denied) кнопок=$($list.Length) найдено=$([bool]$found)"
+    Write-EventLine "Win32 кнопок=$([StrixButton]::NativeCount) подписей=$([StrixButton]::NamedCount) выбор по подписи=$([bool]$found.ByCaption)"
     if($found -and $found.Enabled){return $found}
 }
 function Get-Button([int]$mode){
@@ -184,7 +223,7 @@ function Get-UiaButton([int]$mode){
     if($found.Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){return $pattern}
     Write-EventLine 'InvokePattern недоступен' 'WARN'
 }
-function Set-Profile([int]$mode) {
+function Set-Profile([int]$mode,[switch]$Probe) {
     Check-AC
     $target=$names[$mode]
     $current=Read-Mode
@@ -199,11 +238,13 @@ function Set-Profile([int]$mode) {
         Start-Sleep -Seconds 3
         for($i=0;$i -lt 10;$i++){
             Check-AC
-            if((Read-Mode) -eq $mode){Write-EventLine "Подтверждён $target";return}
+            if((Read-Mode) -eq $mode){Write-EventLine "Подтверждён $target";if($Probe){return $true};return}
             Start-Sleep -Milliseconds 500
         }
         Write-EventLine 'Автоматическое переключение не подтверждено' 'WARN'
     }
+    if($Probe){Write-EventLine 'Проверка без ручной подмены завершена' 'WARN';return $false}
+    $script:manualUsed=$true
     Write-EventLine "Ожидание ручного выбора $target" 'WARN'
     $hint=@('Сбалансированный','Турбо','Тихий')[$mode]
     Write-Host "В G-Helper выбери $target ($hint). Жду до 90 секунд. Enter нажимать не нужно." -ForegroundColor Yellow
@@ -319,12 +360,12 @@ try {
     $folder=Join-Path $homeDir 'Reports'
     $null=[IO.Directory]::CreateDirectory($folder)
     $diag=Join-Path $folder ("StrixBench_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'),$PID)
-    Write-EventLine "StrixBench 0.2.2 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
+    Write-EventLine "StrixBench 0.2.3 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
     Set-Step 'Загрузка модулей Windows'
     Add-Type -AssemblyName @('System.Windows.Forms','UIAutomationClient','UIAutomationTypes')
     Set-Step 'Проверка второго экземпляра'
     $lock=[IO.File]::Open((Join-Path $homeDir 'bench.lock'),'OpenOrCreate','ReadWrite','None')
-    Write-Host 'STRIX BENCH   /   0.2.2     •     Windows x64' -ForegroundColor Cyan
+    Write-Host 'STRIX BENCH   /   0.2.3     •     Windows x64' -ForegroundColor Cyan
     Set-Step 'Оборудование'
     $model=(Get-CimInstance Win32_ComputerSystem).Model
     $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
@@ -342,6 +383,10 @@ try {
     Write-EventLine "Экземпляров G-Helper=$($apps.Count)"
     if($apps.Count -ne 1){throw 'Запусти один экземпляр GHelper.exe и открой его главное окно.'}
     $gh=$apps[0]
+    try {
+        $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+        Write-EventLine "StrixBench с повышенными правами=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+    } catch {Write-EventLine 'Уровень прав не определён' 'WARN'}
     try {
         $version=$gh.MainModule.FileVersionInfo.FileVersion
         if(!$version){$version='не определена'}
@@ -365,7 +410,32 @@ try {
     $status='Отменено'
     Write-Host '1   Тест процессора     ~ 3 мин'
     Write-Host '2   Тест в игре         ~ 5 мин'
-    $choice=Read-Host 'Выбери 1 или 2'
+    Write-Host '3   Проверка переключения без нагрузки'
+    $choice=Read-Host 'Выбери 1, 2 или 3'
+    if($choice -eq '3'){
+        $kind='probe'
+        Set-Step 'Быстрая проверка переключения'
+        Write-Host 'Открой окно G-Helper и оставь его видимым. Будет временно выбран Silent или Balanced, затем исходный режим.'
+        if((Read-Host '1 = начать проверку') -ne '1'){return}
+        Start-Sleep -Seconds 3
+        Check-AC
+        $original=Read-Mode
+        $targetMode=if($original -eq 2){0}else{2}
+        Write-EventLine "Проверка $($names[$original]) > $($names[$targetMode]) > $($names[$original])"
+        Set-Content -LiteralPath $pending -Value $original -Encoding ASCII
+        $changed=$true
+        $status='Прервано'
+        $script:manualUsed=$false
+        $ok=Set-Profile $targetMode -Probe
+        Restore-Original
+        if($ok -and !$script:manualUsed){
+            $status='Оба переключения подтверждены автоматически'
+        }else{
+            $status='Автоматическое переключение не подтверждено'
+        }
+        Write-Host $status
+        return
+    }
     if($choice -notin '1','2'){return}
     $kind='cpu'
     if($choice -eq '2'){

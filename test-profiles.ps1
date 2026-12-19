@@ -49,5 +49,10 @@ $auto=$true
 Set-Profile 2
 if($currentMode -ne 2){throw 'Automatic switch'}
 $auto=$false
+if((Set-Profile 0 -Probe) -ne $false){throw 'Probe must stop when no control exists'}
+$currentMode=0
+$auto=$true
+if((Set-Profile 2 -Probe) -ne $true){throw 'Probe confirmation'}
+$auto=$false
 try {Set-Profile 0; throw 'Missing timeout'} catch {if($_.Exception.Message -notlike '*90 секунд*'){throw}}
 Write-Host 'PASS profile selection, active mode, manual confirmation, automatic switch, timeout'
