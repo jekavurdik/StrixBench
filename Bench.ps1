@@ -320,24 +320,98 @@ function Stop-Sampling($sensor){
         Write-EventLine "GPU отсчётов мощности=$($watts.Count) температуры=$($temps.Count)"
     } catch {Write-Fault $_ 'WARN'} finally {$sensor.Dispose()}
 }
-function Measure-Game($file){
-    if($gameProc.HasExited){throw 'Игра закрыта.'}
-    $argsPM='--process_id '+$gameProc.Id+' --timed 30 --terminate_after_timed --no_console_stats --v1_metrics --session_name StrixBench'+$PID+' --output_file "'+$file+'"'
+function Get-TraceReason([string]$message){
+    $message=$message.Replace([string][char]0,'')
+    if($message -match 'trace session named .*already running'){return 'ETW 183 — имя сеанса занято'}
+    if($message -match 'access denied'){return 'ETW 5 — Windows отказала в доступе'}
+    if($message -match 'failed to start trace session:\s*error code (\d{1,10})'){
+        $number=$Matches[1]
+        switch($number){
+            '1450' {return 'ETW 1450 — недостаточно системных ресурсов для сеанса'}
+            '87' {return 'ETW 87 — неверный параметр'}
+            '5' {return 'ETW 5 — Windows отказала в доступе'}
+            default {return "ETW Win32=$number"}
+        }
+    }
+    if($message -match 'file not found'){return 'ETW 2 — файл не найден'}
+    if($message -match 'path not found'){return 'ETW 3 — путь не найден'}
+    if($message -match 'invalid --session_name'){return 'ETW — недопустимое имя сеанса'}
+    if($message -match 'invalid --etl_file'){return 'ETW — повреждён файл трассировки'}
+    if($message -match 'unrecognized option'){return 'PresentMon не распознал параметр'}
+    return 'Дополнительный код Windows не получен'
+}
+function Invoke-Trace([int]$processId,[string]$file,[string]$variant){
+    $session='StrixBench'+[guid]::NewGuid().ToString('N')
+    $seconds=if($file){30}else{2}
+    $opts="--process_id $processId --timed $seconds --terminate_after_timed --no_console_stats --session_name $session"
+    if($variant -eq 'minimal'){$opts+=' --no_track_display --no_track_gpu --no_track_input'}
+    if($file){$opts+=' --v1_metrics --output_file "'+$file+'"'}else{$opts+=' --no_csv'}
     $proc=[Diagnostics.Process]::new()
     $proc.StartInfo.FileName=$pm
-    $proc.StartInfo.Arguments=$argsPM
+    $proc.StartInfo.Arguments=$opts
     $proc.StartInfo.UseShellExecute=$false
-    $null=$proc.Start()
-    $sensor=Start-Sampling
+    $proc.StartInfo.RedirectStandardError=$true
+    $sensor=$null
+    $started=$false
     try {
+        $started=$proc.Start()
+        $errorsTask=$proc.StandardError.ReadToEndAsync()
         $clock=[Diagnostics.Stopwatch]::StartNew()
+        if($file -and !$proc.WaitForExit(200)){$sensor=Start-Sampling}
         while(!$proc.WaitForExit(500)){
             Check-AC
-            if($clock.Elapsed.TotalSeconds -gt 48){throw 'Тайм-аут PresentMon.'}
+            if($clock.Elapsed.TotalSeconds -gt ($seconds+15)){throw 'Тайм-аут PresentMon.'}
         }
-        Write-EventLine "PresentMon exit=$($proc.ExitCode)"
-        if($proc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $file)){throw 'PresentMon не начал запись. Проверь права доступа к сеансам ETW и указанный процесс.'}
-    } finally {Stop-Sampling $sensor; if(!$proc.HasExited){$proc.Kill()}}
+        $code=$proc.ExitCode
+        $reason=if($code -eq 0){'OK'}else{Get-TraceReason $errorsTask.GetAwaiter().GetResult()}
+        Write-EventLine "PresentMon $variant exit=$code | $reason"
+        return [pscustomobject]@{Code=$code; Reason=$reason}
+    } finally {
+        if($sensor){Stop-Sampling $sensor}
+        if($started -and !$proc.HasExited){$proc.Kill()}
+        $proc.Dispose()
+    }
+}
+function Test-Capture {
+    Write-Host 'Проверка запуска PresentMon до выбора игры...'
+    foreach($variant in 'full','minimal'){
+        Check-AC
+        $check=Invoke-Trace $PID '' $variant
+        if($check.Code -eq 0){return $variant}
+        if($check.Code -ne 6){break}
+    }
+    throw "Сеанс захвата не запущен. PresentMon exit=$($check.Code). $($check.Reason). Профили не менялись."
+}
+function Select-Game {
+    while($true){
+        Get-Process | Where-Object {$_.MainWindowTitle -or $_.ProcessName -in 'bfv','bf2042'} | Sort-Object ProcessName | Format-Table -Property @('Id','ProcessName') -AutoSize | Out-Host
+        $entry=Read-Host 'PID игры или точное имя процесса без .exe. Enter обновляет список, Q отменяет'
+        if($entry -eq 'q'){return}
+        if(!$entry){continue}
+        $value=0
+        if([int]::TryParse($entry,[ref]$value)){
+            $choices=@(Get-Process -Id $value -ErrorAction SilentlyContinue)
+        }else{
+            $nameOnly=$entry.Trim() -replace '\.exe$',''
+            $choices=@(Get-Process | Where-Object {$_.ProcessName -eq $nameOnly})
+        }
+        if($choices.Count -eq 1 -and $choices[0].Id -gt 4 -and $choices[0].Id -ne $PID){
+            Write-Host "Выбран процесс $($choices[0].ProcessName) ($($choices[0].Id))"
+            return $choices[0]
+        }
+        Write-Host 'Не удалось однозначно определить игру. Укажи её PID.' -ForegroundColor Yellow
+    }
+}
+function Measure-Game($file){
+    if($gameProc.HasExited){throw 'Игра закрыта.'}
+    $capture=Invoke-Trace $gameProc.Id $file $script:traceMode
+    if($capture.Code -eq 6 -and $script:traceMode -eq 'full'){
+        $script:traceMode='minimal'
+        $file=$file+'.retry.csv'
+        $capture=Invoke-Trace $gameProc.Id $file $script:traceMode
+    }
+    if($capture.Code -ne 0){throw "PresentMon exit=$($capture.Code). $($capture.Reason)"}
+    if(!(Test-Path -LiteralPath $file)){throw 'Захват запущен, но CSV не создан. Проверь процесс игры и наличие кадров.'}
     $lines=@(Import-Csv -LiteralPath $file | ForEach-Object {
         if($_.MsBetweenPresents -and $_.SwapChainAddress){$_.SwapChainAddress+' '+$_.MsBetweenPresents}
     })
@@ -360,12 +434,12 @@ try {
     $folder=Join-Path $homeDir 'Reports'
     $null=[IO.Directory]::CreateDirectory($folder)
     $diag=Join-Path $folder ("StrixBench_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'),$PID)
-    Write-EventLine "StrixBench 0.2.3 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
+    Write-EventLine "StrixBench 0.2.4 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
     Set-Step 'Загрузка модулей Windows'
     Add-Type -AssemblyName @('System.Windows.Forms','UIAutomationClient','UIAutomationTypes')
     Set-Step 'Проверка второго экземпляра'
     $lock=[IO.File]::Open((Join-Path $homeDir 'bench.lock'),'OpenOrCreate','ReadWrite','None')
-    Write-Host 'STRIX BENCH   /   0.2.3     •     Windows x64' -ForegroundColor Cyan
+    Write-Host 'STRIX BENCH   /   0.2.4     •     Windows x64' -ForegroundColor Cyan
     Set-Step 'Оборудование'
     $model=(Get-CimInstance Win32_ComputerSystem).Model
     $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
@@ -442,9 +516,11 @@ try {
         $kind='game'
         Set-Step 'Подготовка PresentMon 2.6.1'
         $pm=Get-PresentMon
+        Set-Step 'Проверка сеанса ETW'
+        $script:traceMode=Test-Capture
         Set-Step 'Выбор процесса игры'
-        Get-Process | Where-Object {$_.MainWindowTitle} | Format-Table -Property @('Id','ProcessName') -AutoSize | Out-Host
-        $gameProc=Get-Process -Id ([int](Read-Host 'Введи числовой Id игры из списка'))
+        $gameProc=Select-Game
+        if(!$gameProc){return}
         Write-Host 'После старта за 15 секунд вернись в игру. Оставь одинаковую сцену без меню, загрузок и лимита FPS.'
     }else{
         Set-Step 'Подготовка теста CPU'
