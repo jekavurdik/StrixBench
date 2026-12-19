@@ -63,29 +63,76 @@ function Check-AC {
     }
     if($cancel -and [Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Escape'){throw 'Остановлено по Esc.'}
 }
+function Find-ProfileControl($controls,[int]$mode){
+    $labels=switch($mode){
+        0 {'Balanced','Баланс','Сбалансированный','Сбалансир.','Ausbalanciert','Gebalanceerd'}
+        1 {'Turbo','Турбо'}
+        2 {'Silent','Тихий','Тихо','Leise','Stil'}
+    }
+    $id='button'+$names[$mode]
+    $exact=@($controls | Where-Object {$_.Id -eq $id})
+    if($exact.Count -eq 1){return $exact[0]}
+    if($exact.Count -gt 1){return}
+    $byName=@($controls | Where-Object {$_.IsButton -and ($labels -contains $_.Label) -and $_.Id -notmatch '^button(Balanced|Turbo|Silent)$'})
+    if($byName.Count -eq 1){return $byName[0]}
+}
 function Get-Button([int]$mode){
     $gh.Refresh()
-    $win=$gh.MainWindowHandle
-    if($win.ToInt64() -eq 0){throw 'Открой главное окно G-Helper и оставь его открытым.'}
-    $root=[Windows.Automation.AutomationElement]::FromHandle($win)
-    $id='button'+$names[$mode]
-    $cond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
-    $btn=$root.FindFirst([Windows.Automation.TreeScope]::Descendants,$cond)
-    if(!$btn -or !$btn.Current.IsEnabled){throw "Кнопка $id недоступна. Закрой дополнительные окна G-Helper. Проверь права запуска обеих программ."}
-    return $btn.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+    if($gh.HasExited){throw 'G-Helper закрыт.'}
+    $pidFilter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$gh.Id)
+    $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$pidFilter)
+    $controls=@(
+        foreach($window in $windows){
+            try {
+                if($window.Current.IsOffscreen){continue}
+                foreach($el in $window.FindAll([Windows.Automation.TreeScope]::Descendants,$pidFilter)){
+                    $info=$el.Current
+                    $isButton=$info.ControlType -eq [Windows.Automation.ControlType]::Button
+                    if($isButton -or $info.AutomationId -match '^button(Balanced|Turbo|Silent)$'){
+                        [pscustomobject]@{Id=$info.AutomationId; Label=([string]$info.Name).Trim(); IsButton=$isButton; Enabled=$info.IsEnabled; Element=$el}
+                    }
+                }
+            } catch {Write-Fault $_ 'WARN'}
+        }
+    )
+    $found=Find-ProfileControl $controls $mode
+    Write-EventLine "UIA $($names[$mode]) окон=$($windows.Count) элементов=$($controls.Count) найдено=$([bool]$found)"
+    if(!$found){return}
+    if(!$found.Enabled){Write-EventLine 'Кнопка отключена' 'WARN';return}
+    $pattern=$null
+    if($found.Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){return $pattern}
+    Write-EventLine 'InvokePattern недоступен' 'WARN'
 }
 function Set-Profile([int]$mode) {
     Check-AC
-    Write-EventLine "Запрошен $($names[$mode])"
-    $button=Get-Button $mode
-    if((Read-Mode) -eq $mode){Write-EventLine "Уже активен $($names[$mode])";return}
-    $button.Invoke()
-    Start-Sleep -Seconds 3
-    for($i=0;$i -lt 10;$i++){
-        if((Read-Mode) -eq $mode){Write-EventLine "Подтверждён $($names[$mode])";return}
-        Start-Sleep -Milliseconds 500
+    $target=$names[$mode]
+    $current=Read-Mode
+    Write-EventLine "Текущий $($names[$current]) | запрошен $target"
+    if($current -eq $mode){return}
+    $invoked=$false
+    try {
+        $button=Get-Button $mode
+        if($button){$button.Invoke(); $invoked=$true}
+    } catch {Write-Fault $_ 'WARN'}
+    if($invoked){
+        Start-Sleep -Seconds 3
+        for($i=0;$i -lt 10;$i++){
+            Check-AC
+            if((Read-Mode) -eq $mode){Write-EventLine "Подтверждён $target";return}
+            Start-Sleep -Milliseconds 500
+        }
+        Write-EventLine 'Автоматическое переключение не подтверждено' 'WARN'
     }
-    throw "G-Helper не подтвердил режим $($names[$mode])."
+    Write-EventLine "Ожидание ручного выбора $target" 'WARN'
+    $hint=@('Сбалансированный','Турбо','Тихий')[$mode]
+    Write-Host "В G-Helper выбери $target ($hint). Жду до 90 секунд. Enter нажимать не нужно." -ForegroundColor Yellow
+    if($kind -eq 'game'){Write-Host 'После выбора сразу вернись в игру.'}
+    for($i=0;$i -lt 90;$i++){
+        Check-AC
+        if((Read-Mode) -eq $mode){Write-EventLine "Подтверждён вручную $target";return}
+        Start-Sleep -Seconds 1
+    }
+    throw "G-Helper не подтвердил режим $target за 90 секунд."
 }
 function Restore-Original {
     Set-Step "Восстановление $($names[$original])"
@@ -191,12 +238,12 @@ try {
     $folder=Join-Path $homeDir 'Reports'
     $null=[IO.Directory]::CreateDirectory($folder)
     $diag=Join-Path $folder ("StrixBench_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'),$PID)
-    Write-EventLine "StrixBench 0.2 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
+    Write-EventLine "StrixBench 0.2.1 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
     Set-Step 'Загрузка модулей Windows'
     Add-Type -AssemblyName @('System.Windows.Forms','UIAutomationClient','UIAutomationTypes')
     Set-Step 'Проверка второго экземпляра'
     $lock=[IO.File]::Open((Join-Path $homeDir 'bench.lock'),'OpenOrCreate','ReadWrite','None')
-    Write-Host 'STRIX BENCH   /   0.2     •     Windows x64' -ForegroundColor Cyan
+    Write-Host 'STRIX BENCH   /   0.2.1     •     Windows x64' -ForegroundColor Cyan
     Set-Step 'Оборудование'
     $model=(Get-CimInstance Win32_ComputerSystem).Model
     $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
@@ -214,7 +261,11 @@ try {
     Write-EventLine "Экземпляров G-Helper=$($apps.Count)"
     if($apps.Count -ne 1){throw 'Запусти один экземпляр GHelper.exe и открой его главное окно.'}
     $gh=$apps[0]
-    try {Write-EventLine "G-Helper $($gh.MainModule.FileVersionInfo.FileVersion)"} catch {Write-Fault $_ 'WARN'}
+    try {
+        $version=$gh.MainModule.FileVersionInfo.FileVersion
+        if(!$version){$version='не определена'}
+        Write-EventLine "G-Helper $version"
+    } catch {Write-Fault $_ 'WARN'}
     $cfg=Join-Path $env:APPDATA 'GHelper\config.json'
     if($gh.Path){
         $localCfg=Join-Path (Split-Path $gh.Path) 'config.json'
@@ -282,8 +333,7 @@ public static class StrixWork {
     $status='Прервано'
     Set-Step "Проверка metrics.js ($kind)"
     $null=Invoke-Metrics cpu @('0 10 10','1 12 12','2 5 5','2 5 5','1 12 12','0 10 10')
-    Set-Step 'Проверка кнопок G-Helper'
-    foreach($m in 0,1,2){$null=Get-Button $m}
+    Write-Host 'Следи за подсказками. Если кнопка недоступна, программа попросит выбрать профиль вручную.'
     Start-Sleep -Seconds 3
     Set-Step 'Чтение исходного режима'
     $original=Read-Mode
