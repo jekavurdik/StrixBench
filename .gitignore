@@ -1,0 +1,9 @@
+*.csv
+*.log
+*.zip
+*.exe
+*.tmp
+result.txt
+restore.txt
+config.json
+bench.lock
