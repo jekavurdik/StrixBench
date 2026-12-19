@@ -1,10 +1,49 @@
 ﻿$ErrorActionPreference='Stop'
-Add-Type -AssemblyName @('System.Windows.Forms','UIAutomationClient','UIAutomationTypes')
+$stage='Запуск'
+$status='Прервано'
+$diag=$null
+$failedLog=$false
+$seenFailure=$false
+function Write-EventLine([string]$message,[string]$level='INFO'){
+    try {
+        $message=$message -replace '[\r\n\t]+',' '
+        $entry='{0} [{1}] {2} | {3}' -f (Get-Date -Format 'HH:mm:ss.fff'),$level,$script:stage,$message
+        [IO.File]::AppendAllText($script:diag,$entry+[Environment]::NewLine,[Text.Encoding]::UTF8)
+    } catch {
+        if(!$script:failedLog){Write-Host 'Не удалось записать журнал. Проверь доступ к папке и свободное место.' -ForegroundColor Yellow}
+        $script:failedLog=$true
+    }
+}
+function Set-Step([string]$name){
+    $script:stage=$name
+    Write-EventLine 'Начало'
+}
+function Write-Fault($record,[string]$level='ERROR'){
+    if($level -eq 'ERROR'){$script:seenFailure=$true}
+    try {
+        $ex=$record.Exception
+        $pos=$record.InvocationInfo
+        $code=($record.FullyQualifiedErrorId -split ',')[0]
+        if($code -notmatch '^[A-Za-z0-9._-]{1,90}$'){$code='ScriptError'}
+        $detail="Bench.ps1 L$($pos.ScriptLineNumber):$($pos.OffsetInLine) | $($ex.GetType().FullName) | $($record.CategoryInfo.Category) | $code | HRESULT $('0x{0:X8}' -f $ex.HResult)"
+        # Only the app's own throws use controlled strings. Other exceptions may include user input.
+        if($ex.WasThrownFromThrowStatement -and $pos.ScriptName -eq $PSCommandPath -and $pos.Line -match '\bthrow\s+'){
+            $detail+=' | '+$ex.Message
+        }else{
+            $detail+=' | '+$ex.GetBaseException().GetType().Name
+            if($ex -is [ComponentModel.Win32Exception]){$detail+=" | Win32=$($ex.NativeErrorCode)"}
+            if($ex.Response.StatusCode){$detail+=" | HTTP=$([int]$ex.Response.StatusCode)"}
+        }
+        Write-EventLine $detail $level
+        $trace=@([regex]::Matches([string]$record.ScriptStackTrace,'(?i)Bench\.ps1:\D*?(\d+)') | ForEach-Object {$_.Groups[1].Value})
+        if($trace.Count){Write-EventLine ('Строки вызовов '+($trace -join ' > ')) $level}
+    } catch {Write-EventLine 'Ошибка при разборе исключения' $level}
+}
 $inv=[Globalization.CultureInfo]::InvariantCulture
 $names=@('Balanced','Turbo','Silent')
 $engine="$env:SystemRoot\System32\cscript.exe"
 $homeDir=Join-Path $env:LOCALAPPDATA 'StrixBench'
-$null=New-Item $homeDir -ItemType Directory -Force
+
 $pending=Join-Path $homeDir 'restore.txt'
 $changed=$false
 $cancel=$true
@@ -13,7 +52,7 @@ function Read-Mode {
         try {
             $m=(Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).performance_mode
             if("$m" -match '^[012]$'){return [int]$m}
-        } catch {}
+        } catch {if($i -eq 3){Write-Fault $_ 'WARN'}}
         Start-Sleep -Milliseconds 250
     }
     throw 'Не удалось прочитать режим. Выбери Balanced в G-Helper и подожди 5 секунд.'
@@ -37,26 +76,30 @@ function Get-Button([int]$mode){
 }
 function Set-Profile([int]$mode) {
     Check-AC
+    Write-EventLine "Запрошен $($names[$mode])"
     $button=Get-Button $mode
-    if((Read-Mode) -eq $mode){return}
+    if((Read-Mode) -eq $mode){Write-EventLine "Уже активен $($names[$mode])";return}
     $button.Invoke()
     Start-Sleep -Seconds 3
     for($i=0;$i -lt 10;$i++){
-        if((Read-Mode) -eq $mode){return}
+        if((Read-Mode) -eq $mode){Write-EventLine "Подтверждён $($names[$mode])";return}
         Start-Sleep -Milliseconds 500
     }
     throw "G-Helper не подтвердил режим $($names[$mode])."
 }
 function Restore-Original {
+    Set-Step "Восстановление $($names[$original])"
     $script:cancel=$false
     Start-Sleep -Seconds 3
     Set-Profile $original
     Remove-Item -LiteralPath $pending
     $script:changed=$false
+    Write-EventLine "Восстановлен $($names[$original])"
     Write-Host "Восстановлен режим $($names[$original])." -ForegroundColor Green
 }
 function Invoke-Metrics($op,$lines){
     $out=@($lines | & $engine //nologo "$PSScriptRoot\metrics.js" $op)
+    Write-EventLine "metrics.js $op exit=$LASTEXITCODE"
     if($LASTEXITCODE -ne 0 -or !$out.Count){throw 'Ошибка анализа. Проверь Windows Script Host и длительность захвата кадров.'}
     return $out
 }
@@ -78,7 +121,7 @@ function Get-PresentMon {
 }
 function Start-Sampling {
     $smi="$env:SystemRoot\System32\nvidia-smi.exe"
-    if(!(Test-Path $smi)){return}
+    if(!(Test-Path $smi)){Write-EventLine 'nvidia-smi недоступен' 'WARN';return}
     try {
         $sensor=[Diagnostics.Process]::new()
         $sensor.StartInfo.FileName=$smi
@@ -88,7 +131,7 @@ function Start-Sampling {
         $sensor.StartInfo.CreateNoWindow=$true
         $null=$sensor.Start()
         return $sensor
-    } catch {return}
+    } catch {Write-Fault $_ 'WARN';return}
 }
 function Stop-Sampling($sensor){
     if(!$sensor){return}
@@ -105,7 +148,8 @@ function Stop-Sampling($sensor){
         }
         if($watts.Count -ge 20){$script:power=($watts | Measure-Object -Average).Average}
         if($temps.Count -ge 20){$script:temp=($temps | Measure-Object -Maximum).Maximum}
-    } catch {} finally {$sensor.Dispose()}
+        Write-EventLine "GPU отсчётов мощности=$($watts.Count) температуры=$($temps.Count)"
+    } catch {Write-Fault $_ 'WARN'} finally {$sensor.Dispose()}
 }
 function Measure-Game($file){
     if($gameProc.HasExited){throw 'Игра закрыта.'}
@@ -122,11 +166,13 @@ function Measure-Game($file){
             Check-AC
             if($clock.Elapsed.TotalSeconds -gt 48){throw 'Тайм-аут PresentMon.'}
         }
+        Write-EventLine "PresentMon exit=$($proc.ExitCode)"
         if($proc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $file)){throw 'PresentMon не начал запись. Проверь права доступа к сеансам ETW и указанный процесс.'}
     } finally {Stop-Sampling $sensor; if(!$proc.HasExited){$proc.Kill()}}
     $lines=@(Import-Csv -LiteralPath $file | ForEach-Object {
         if($_.MsBetweenPresents -and $_.SwapChainAddress){$_.SwapChainAddress+' '+$_.MsBetweenPresents}
     })
+    Write-EventLine "Строк PresentMon=$($lines.Count)"
     if($lines.Count -lt 150){throw 'Слишком мало кадров. Выбери процесс самой игры и держи игру на переднем плане.'}
     $pair=(Invoke-Metrics frames $lines).Split(' ')
     return @([double]::Parse($pair[0],$inv),[double]::Parse($pair[1],$inv))
@@ -142,20 +188,39 @@ function Measure-Processor {
 }
 $lock=$null
 try {
+    $folder=Join-Path $homeDir 'Reports'
+    $null=[IO.Directory]::CreateDirectory($folder)
+    $diag=Join-Path $folder ("StrixBench_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'),$PID)
+    Write-EventLine "StrixBench 0.2 | $(Get-Date -Format 'yyyy-MM-dd') | Windows $([Environment]::OSVersion.Version) | PS $($PSVersionTable.PSVersion) | x64=$([Environment]::Is64BitProcess)"
+    Set-Step 'Загрузка модулей Windows'
+    Add-Type -AssemblyName @('System.Windows.Forms','UIAutomationClient','UIAutomationTypes')
+    Set-Step 'Проверка второго экземпляра'
     $lock=[IO.File]::Open((Join-Path $homeDir 'bench.lock'),'OpenOrCreate','ReadWrite','None')
-    Write-Host 'STRIX BENCH   /   0.1     •     Windows x64' -ForegroundColor Cyan
-    Write-Host (Get-CimInstance Win32_ComputerSystem).Model
-    Write-Host (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
-    Get-CimInstance Win32_VideoController | ForEach-Object {Write-Host $_.Name}
+    Write-Host 'STRIX BENCH   /   0.2     •     Windows x64' -ForegroundColor Cyan
+    Set-Step 'Оборудование'
+    $model=(Get-CimInstance Win32_ComputerSystem).Model
+    $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+    Write-Host "$model / $cpu"
+    Write-EventLine "Модель=$model | CPU=$cpu"
+    Get-CimInstance Win32_VideoController | ForEach-Object {
+        Write-Host $_.Name
+        Write-EventLine "GPU=$($_.Name) | driver=$($_.DriverVersion)"
+    }
+    Set-Step 'Питание'
+    Write-EventLine "AC=$([Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus)"
     Check-AC
+    Set-Step 'Поиск G-Helper'
     $apps=@(Get-Process -Name GHelper -ErrorAction SilentlyContinue)
+    Write-EventLine "Экземпляров G-Helper=$($apps.Count)"
     if($apps.Count -ne 1){throw 'Запусти один экземпляр GHelper.exe и открой его главное окно.'}
     $gh=$apps[0]
+    try {Write-EventLine "G-Helper $($gh.MainModule.FileVersionInfo.FileVersion)"} catch {Write-Fault $_ 'WARN'}
     $cfg=Join-Path $env:APPDATA 'GHelper\config.json'
     if($gh.Path){
         $localCfg=Join-Path (Split-Path $gh.Path) 'config.json'
         if(Test-Path -LiteralPath $localCfg){$cfg=$localCfg}
     }
+    Write-EventLine "Конфигурация доступна=$(Test-Path -LiteralPath $cfg)"
     if(Test-Path $pending){
         $saved=(Get-Content $pending -Raw).Trim()
         if($saved -notmatch '^[012]$'){throw 'Неверный файл восстановления.'}
@@ -164,6 +229,8 @@ try {
         else {if((Read-Host 'Чтобы удалить отметку восстановления, введи 2 ещё раз') -ne '2'){return}; Remove-Item $pending}
         $cancel=$true
     }
+    Set-Step 'Выбор теста'
+    $status='Отменено'
     Write-Host '1   Тест процессора     ~ 3 мин'
     Write-Host '2   Тест в игре         ~ 5 мин'
     $choice=Read-Host 'Выбери 1 или 2'
@@ -171,11 +238,14 @@ try {
     $kind='cpu'
     if($choice -eq '2'){
         $kind='game'
+        Set-Step 'Подготовка PresentMon 2.6.1'
         $pm=Get-PresentMon
+        Set-Step 'Выбор процесса игры'
         Get-Process | Where-Object {$_.MainWindowTitle} | Format-Table -Property @('Id','ProcessName') -AutoSize | Out-Host
         $gameProc=Get-Process -Id ([int](Read-Host 'Введи числовой Id игры из списка'))
         Write-Host 'После старта за 15 секунд вернись в игру. Оставь одинаковую сцену без меню, загрузок и лимита FPS.'
     }else{
+        Set-Step 'Подготовка теста CPU'
         Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
@@ -209,10 +279,15 @@ public static class StrixWork {
     Write-Host 'Будут активированы Balanced, Turbo и Silent с твоими текущими настройками.' -ForegroundColor Yellow
     Write-Host 'Используй стабильные профили. Остановка — Esc в этом окне. Не закрывай G-Helper.'
     if((Read-Host '1 = начать') -ne '1'){return}
+    $status='Прервано'
+    Set-Step "Проверка metrics.js ($kind)"
     $null=Invoke-Metrics cpu @('0 10 10','1 12 12','2 5 5','2 5 5','1 12 12','0 10 10')
+    Set-Step 'Проверка кнопок G-Helper'
     foreach($m in 0,1,2){$null=Get-Button $m}
     Start-Sleep -Seconds 3
+    Set-Step 'Чтение исходного режима'
     $original=Read-Mode
+    Write-EventLine "Исходный профиль $($names[$original])"
     $dir=Join-Path $homeDir (Get-Date -Format 'yyyyMMdd-HHmmss')
     $null=New-Item $dir -ItemType Directory
     $report=Join-Path $dir 'result.txt'
@@ -226,9 +301,11 @@ public static class StrixWork {
         foreach($m in 0,1,2,2,1,0){
             $index++
             Write-Host "[$index/6] $($names[$m])" -ForegroundColor Cyan
+            Set-Step "$kind $index/6 $($names[$m]) — переключение"
             Set-Profile $m
             for($i=0;$i -lt 8;$i++){Check-AC; Start-Sleep -Seconds 1}
             if((Read-Mode) -ne $m){throw 'Режим изменился.'}
+            Set-Step "$kind $index/6 $($names[$m]) — замер"
             $power=0
             $temp=0
             if($kind -eq 'game'){$v=Measure-Game (Join-Path $dir "frames$index.csv")}
@@ -241,10 +318,16 @@ public static class StrixWork {
             else {$line+=' млн итераций/с'}
             if($power -gt 0){$line+='   GPU {0:N1} Вт   {1:N2} FPS/Вт' -f $power,($v[0]/$power)}
             if($temp -gt 0){$line+='   пик GPU {0} °C' -f $temp}
+            Write-EventLine $line
             Write-Host $line
             Add-Content $report $line -Encoding UTF8
         }
-    } finally {Restore-Original}
+    } catch {
+        Write-Fault $_
+        throw
+    }
+    Restore-Original
+    Set-Step 'Сравнение результатов'
     $results=@(Invoke-Metrics $kind $rows)
     if($results.Count -ne 4){throw 'Неполный результат анализа.'}
     $summary=@('','Среднее за два прогона')
@@ -259,21 +342,38 @@ public static class StrixWork {
     $best=[int]$results[3]
     if($best -lt 0){$summary+='Нет надёжного выбора. Повтори тест в одинаковых условиях.'}
     else {$summary+="Рекомендация для этого теста — $($names[$best])"}
+    foreach($item in $summary){if($item){Write-EventLine $item}}
     $summary | Add-Content $report -Encoding UTF8
     $summary | ForEach-Object {Write-Host $_ -ForegroundColor Cyan}
     if($best -ge 0 -and $best -ne $original -and (Read-Host '1 = применить рекомендацию, Enter = сохранить исходный режим') -eq '1'){
         Set-Content $pending $original -Encoding ASCII
         $changed=$true
+        Set-Step "Применение $($names[$best])"
         Set-Profile $best
         Remove-Item $pending
         $changed=$false
         Write-Host "Выбран $($names[$best])"
     }
-} catch {Write-Host $_.Exception.Message -ForegroundColor Red}
+    $status='Завершено'
+} catch {
+    if(!$seenFailure){Write-Fault $_}
+    $status='Ошибка'
+    if($_.Exception.Message -in 'Остановлено по Esc.','Загрузка отменена.'){$status='Отменено'}
+    Write-Host $_.Exception.Message -ForegroundColor Red
+}
 finally {
     if($changed){
-        try {Restore-Original} catch {Write-Host "Верни вручную $($names[$original]) в G-Helper или запусти тест заново для восстановления." -ForegroundColor Yellow}
+        try {Restore-Original} catch {Write-Fault $_; $status='Ошибка восстановления'; Write-Host "Верни вручную $($names[$original]) в G-Helper или запусти тест заново для восстановления." -ForegroundColor Yellow}
     }
     if($lock){$lock.Dispose()}
+    $stage='Итог'
+    Write-EventLine $status
+    if($diag -and [IO.File]::Exists($diag)){
+        Write-Host "Файл для отправки в чат — $diag" -ForegroundColor Cyan
+        if($status -like 'Ошибка*'){
+            try {Start-Process "$env:SystemRoot\explorer.exe" -ArgumentList ('/select,"'+$diag+'"')} catch {}
+        }
+    }else{Write-Host 'Журнал не создан.' -ForegroundColor Yellow}
+    if($status -like 'Ошибка*'){exit 2}
 }
 

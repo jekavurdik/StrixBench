@@ -7,3 +7,5 @@ result.txt
 restore.txt
 config.json
 bench.lock
+StrixBench_*.txt
+Reports/
